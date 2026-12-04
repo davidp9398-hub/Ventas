@@ -100,7 +100,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 /* ---------- Conexión (claves públicas; la seguridad la dan los roles de la base de datos) ---------- */
 var SUPABASE_URL = 'https://gkhomooeuogtwhasdyuo.supabase.co';
 var SUPABASE_KEY = 'sb_publishable_6vB64x8E8iTsOIKfXsmzOg_yh2Gg0sU';
-var VERSION = '5.4';
+var VERSION = '5.6';
 
 var app = document.getElementById('app');
 if (!window.supabase) {
@@ -203,6 +203,7 @@ var S = {
   rs:{busy:false, prog:'', res:null},
   tal:{N:0, F:0}, tl:{ser:'N', datos:null, q:'', res:null},
   vt:{fecha:'', q:'', lista:null, det:null, ed:null, mot:null},
+  pn:{lista:null}, compl:null, edad:null,
   rst:{pk:null, nombre:'', modo:'agregar', conf:'', busy:false, prog:'', res:null, notas:[], actual:null},
   aud:{filtro:'', lista:null}
 };
@@ -279,6 +280,16 @@ async function correr(j){
     }
     return;
   }
+  if (j.tipo === 'pendiente') {
+    r = await conTiempo(db.from('pendientes').upsert(p.row, {onConflict:'id'}), 20000);
+    if (r.error) throw r.error;
+    return;
+  }
+  if (j.tipo === 'pend_cerrar') {
+    r = await conTiempo(db.from('pendientes').update({estado:p.estado, ref_id:p.ref || null}).eq('id', p.id).select('id'), 20000);
+    if (r.error) throw r.error;
+    return;
+  }
   throw new Error('Tipo de registro desconocido.');
 }
 
@@ -297,7 +308,7 @@ async function pasada(){
       j.est = 'error'; j.err = errTxt(e); qSave(); cambio = true;
     }
   }
-  if (cambio) { S.ini = null; S.saldos = null; if (S.user) render(); }
+  if (cambio) { S.ini = null; S.saldos = null; if (S.user) render(); cargarPend(); }
 }
 
 function sync(){
@@ -331,6 +342,8 @@ function tituloJob(j){
   var p = j.payload;
   if (j.tipo === 'venta') return 'Venta ' + money(p.venta.total) + ' · ' + esc(p.cli || 'cliente') + (p.venta.talonario_numero ? ' · ' + esc(etqTal(p.venta.talonario_serie, p.venta.talonario_numero)) : '');
   if (j.tipo === 'mostrador') return 'Total de mostrador ' + money(p.total) + ' · ' + fdate(p.fecha);
+  if (j.tipo === 'pendiente') return 'Por completar: ' + esc((p.row.datos && p.row.datos.titulo) || '');
+  if (j.tipo === 'pend_cerrar') return 'Cerrar un pendiente';
   return 'Registro';
 }
 
@@ -351,7 +364,7 @@ function entrarSinConexion(u){
   var c = lsGet('cat_' + u.id) || {};
   S.user = {id:u.id, email:u.email}; S.rol = u.rol; S.nombre = u.nombre || u.email;
   S.clientes = c.clientes || []; S.productos = c.productos || []; S.precios = c.precios || []; S.proveedores = c.proveedores || [];
-  S.perfiles = []; S.perfMap = {}; S.tal = lsGet('tal_' + u.id) || {N:0, F:0};
+  S.perfiles = []; S.perfMap = {}; S.tal = lsGet('tal_' + u.id) || {N:0, F:0}; S.pn.lista = lsGet('pend_' + u.id) || [];
   S.tab = 'venta'; S.vm = 'cli'; S.mo.fecha = hoy(); S.rep.ref = hoy(); S.rep.datos = null;
   S.off = true; S.boot = false; S.busy = false; S.err = ''; S.msg = '';
   qLoad(); render(); sync();
@@ -402,6 +415,165 @@ function vTalForm(){
     '<button onclick="A.talUsar()">Usar ' + t.serie + sg + '</button></div><div id="tal-av" class="sub" style="min-height:18px;margin:3px 0 8px"></div>';
 }
 
+/* ---------- Por completar (ventas y compras guardadas para después) ---------- */
+function listaPend(){
+  var srv = S.pn.lista || [], out = [], ids = {}, cerrados = {};
+  S.q.forEach(function(j){ if (j.tipo === 'pend_cerrar') cerrados[j.payload.id] = 1; });
+  S.q.forEach(function(j){
+    if (j.tipo !== 'pendiente') return;
+    var r = j.payload.row;
+    ids[r.id] = 1;
+    var prev = srv.filter(function(x){ return x.id === r.id; })[0];
+    out.push({id:r.id, tipo:r.tipo, datos:r.datos, resumen:r.resumen, falta:r.falta, estado:'pendiente',
+      creado_por:prev ? prev.creado_por : (S.user ? S.user.id : null), creado_en:r.creado_en || (prev && prev.creado_en) || j.ts});
+  });
+  srv.forEach(function(r){ if (!ids[r.id]) out.push(r); });
+  return out.filter(function(r){ return !cerrados[r.id]; }).sort(function(a, b){ return a.creado_en < b.creado_en ? 1 : -1; });
+}
+async function cargarPend(){
+  if (!S.user) return;
+  var antes = listaPend().length;
+  if (navigator.onLine === false) {
+    if (S.pn.lista === null) S.pn.lista = lsGet('pend_' + S.user.id) || [];
+  } else {
+    try {
+      var r = await conTiempo(db.from('pendientes').select('id,tipo,datos,resumen,falta,estado,creado_por,creado_en').eq('estado', 'pendiente').order('creado_en', {ascending:false}).limit(200), 15000);
+      if (r.error) throw r.error;
+      S.pn.lista = r.data; lsSet('pend_' + S.user.id, r.data);
+    } catch (e) { if (S.pn.lista === null) S.pn.lista = lsGet('pend_' + S.user.id) || []; }
+  }
+  if (S.user && (S.tab === 'pend' || listaPend().length !== antes)) render();
+}
+function pendBar(){
+  if (['venta', 'pagar', 'inicio'].indexOf(S.tab) < 0) return '';
+  var n = listaPend().length;
+  if (!n) return '';
+  return '<div class="wn" style="cursor:pointer" onclick="A.go(\'pend\')">Por completar: ' + n + '. Toca para verlos.</div>';
+}
+function vCompl(){
+  if (!S.compl) return '';
+  return '<div class="wn" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>Completando un pendiente. Al registrarlo, sale de la lista.</span><button onclick="A.pendCancelar()">Cancelar</button></div>';
+}
+function vPend(){
+  var L = listaPend(), h = '<button onclick="A.volverPend()" style="margin-bottom:10px;display:inline-flex;align-items:center;gap:4px">' + ic('back', 18) + ' Volver</button>' + banner();
+  if (S.pn.lista === null && !L.length) return h + '<div class="lbl">Cargando…</div>';
+  if (!L.length) return h + '<div class="lbl" style="padding:24px 0;text-align:center">No hay nada por completar.</div>';
+  h += L.map(function(r){
+    var d = r.datos || {}, quien = S.rol === 'admin' ? nameOf(r.creado_por) : (S.user && r.creado_por === S.user.id ? 'ti' : 'otro usuario');
+    return '<div class="m" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span style="font-weight:600">' + esc(d.titulo || '') +
+      '</span><span class="tag r">' + (r.tipo === 'venta' ? 'Venta' : 'Compra') + '</span></div><div class="sub">' + esc(d.detalle || '') + '</div>' +
+      '<div style="font-size:13px;color:var(--warn);margin:4px 0">Falta: ' + esc(r.falta || '—') + '</div>' +
+      '<div class="sub" style="margin-bottom:8px">Dejado por ' + esc(quien) + ' · ' + esc(dtime(r.creado_en)) + '</div>' +
+      '<div class="seg" style="margin:0"><button class="pri" onclick="A.pendCompletar(\'' + r.id + '\')">Completar</button><button onclick="A.pendDescartar(\'' + r.id + '\')">Descartar</button></div></div>';
+  }).join('');
+  return h + '<div class="lbl">Los pendientes no cuentan en ventas, deudas ni reportes hasta que se completan.</div>';
+}
+function faltaVenta(v, t){
+  var f = [];
+  if (!v.cli) f.push('Cliente');
+  if (!v.lineas.length) f.push('Productos');
+  if (!t.sin && !String(t.numero).replace(/\D/g, '')) f.push('N.º de talonario');
+  return f.join(', ') || 'Revisar y registrar';
+}
+function faltaCompra(c){
+  var f = [];
+  if (!c.prov) f.push('Proveedor');
+  if (!(num(c.monto) > 0)) f.push('Monto');
+  return f.join(', ') || 'Revisar y registrar';
+}
+
+/* ---------- Antigüedad de deudas y estado de cuenta ---------- */
+var CUB = ['0–30 días', '31–60 días', '61–90 días', 'Más de 90 días'];
+function cubeta(d){ return d <= 30 ? 0 : (d <= 60 ? 1 : (d <= 90 ? 2 : 3)); }
+function edadDias(f){ return Math.max(0, Math.round((ref2t(hoy()) - ref2t(String(f).slice(0, 10))) / 864e5)); }
+function fdateY(f){ return fdate(f) + ' ' + String(f).slice(0, 4); }
+function waNum(t){
+  var d = String(t || '').replace(/\D/g, '');
+  if (!d) return '';
+  if (d.indexOf('58') === 0 && d.length >= 11) return d;
+  if (d.charAt(0) === '0') d = d.slice(1);
+  return '58' + d;
+}
+function cubetasDe(pend){
+  var c = [0, 0, 0, 0];
+  (pend || []).forEach(function(p){ c[cubeta(edadDias(p.fecha))] += +p.pendiente; });
+  return c.map(function(v){ return Math.round(v * 100) / 100; });
+}
+function textoEstado(H){
+  var pend = H.pend || [], cub = cubetasDe(pend), L = [];
+  L.push('*Estado de cuenta* · Pescadería El Mero Mero');
+  L.push('Cliente: ' + H.nombre);
+  L.push('Fecha: ' + fdateY(hoy()));
+  L.push('');
+  if (H.saldo > 0.005) {
+    L.push('*Saldo pendiente: ' + money(H.saldo) + '*');
+    cub.forEach(function(v, i){ if (v > 0) L.push('• ' + CUB[i] + ': ' + money(v)); });
+  } else {
+    L.push('*Cuenta al día: sin saldo pendiente.*');
+  }
+  if (pend.length) {
+    L.push(''); L.push('Documentos pendientes:');
+    pend.slice(-12).forEach(function(p){
+      var et = etqTal(p.talonario_serie, p.talonario_numero) || 'Venta a crédito';
+      L.push('• ' + et + ' · ' + fdate(p.fecha) + ' · ' + money(p.total) + (+p.pendiente < +p.total - 0.005 ? ' (pendiente ' + money(p.pendiente) + ')' : ''));
+    });
+    if (pend.length > 12) L.push('… y ' + (pend.length - 12) + ' más antiguos.');
+  }
+  var ab = H.movs.filter(function(m){ return m.t === 'a'; }).slice(0, 3);
+  if (ab.length) { L.push(''); L.push('Últimos abonos:'); ab.forEach(function(a){ L.push('• ' + fdate(a.fecha) + ' · ' + money(a.m)); }); }
+  L.push(''); L.push('Gracias por su preferencia.');
+  return L.join('\n');
+}
+function vEstadoCuenta(H){
+  var cub = cubetasDe(H.pend), h = '<div class="h">Estado de cuenta</div>';
+  if (H.saldo > 0.005) {
+    h += '<div class="m" style="margin-bottom:8px">' + cub.map(function(v, i){
+      return v > 0 ? '<div class="row" style="border:none;padding:3px 0"><span>' + CUB[i] + '</span><span class="' + (i >= 2 ? (i === 3 ? 'bad' : 'warnc') : '') + '">' + money(v) + '</span></div>' : '';
+    }).join('') + '</div>';
+  } else {
+    h += '<div class="sub" style="margin-bottom:8px">Este cliente no tiene saldo pendiente.</div>';
+  }
+  h += '<div class="seg" style="margin:0 0 6px"><button class="pri" onclick="A.estadoWA()">Enviar por WhatsApp</button><button onclick="A.estadoPDF()">PDF</button></div>';
+  h += '<details style="margin-bottom:6px"><summary class="sub" style="cursor:pointer">Ver el mensaje que se enviará</summary><pre style="white-space:pre-wrap;font:inherit;font-size:13px;background:var(--sf2);padding:10px;border-radius:8px;margin:6px 0 0">' + esc(textoEstado(H)) + '</pre></details>';
+  var cl = S.clientes.filter(function(x){ return x.id === H.id; })[0] || {};
+  return h + '<div class="sub">' + (waNum(cl.telefono) ? 'Se abrirá WhatsApp con el chat de este cliente.' : 'Este cliente no tiene teléfono guardado: se abrirá el menú de compartir para que elijas el contacto.') + '</div>';
+}
+function pdfEstado(H){
+  var J = window.jspdf && window.jspdf.jsPDF;
+  if (!J) throw new Error('No se pudo cargar el generador de PDF. Revisa tu conexión e inténtalo de nuevo.');
+  var doc = new J({unit:'mm', format:'a4'}), y = 18, pend = H.pend || [], cub = cubetasDe(pend);
+  function sitio(n){ if (y + n > 285) { doc.addPage(); y = 18; } }
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(16); doc.text('Estado de cuenta', 14, y); y += 7;
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.text('Pescadería El Mero Mero', 14, y); y += 6;
+  doc.text('Cliente: ' + H.nombre, 14, y); y += 5;
+  doc.setFontSize(9); doc.text('Fecha: ' + fdateY(hoy()), 14, y); y += 9;
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(13);
+  doc.text(H.saldo > 0.005 ? 'Saldo pendiente' : 'Cuenta al día', 14, y); doc.text(money(Math.max(0, H.saldo)), 196, y, {align:'right'}); y += 2; doc.line(14, y, 196, y); y += 6;
+  if (H.saldo > 0.005) {
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+    cub.forEach(function(v, i){ if (v > 0) { doc.text(CUB[i], 14, y); doc.text(money(v), 196, y, {align:'right'}); y += 5; } });
+    y += 4;
+  }
+  if (pend.length) {
+    sitio(14); doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text('Documentos pendientes', 14, y); y += 2; doc.line(14, y, 196, y); y += 5;
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+    pend.forEach(function(p){
+      sitio(6);
+      var et = etqTal(p.talonario_serie, p.talonario_numero) || 'Venta a crédito';
+      doc.text(et + ' · ' + fdate(p.fecha) + ' · ' + edadDias(p.fecha) + ' días', 14, y);
+      doc.text(money(p.pendiente) + (+p.pendiente < +p.total - 0.005 ? ' de ' + money(p.total) : ''), 196, y, {align:'right'}); y += 5;
+    });
+    y += 4;
+  }
+  var ab = H.movs.filter(function(m){ return m.t === 'a'; }).slice(0, 8);
+  if (ab.length) {
+    sitio(14); doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text('Últimos abonos', 14, y); y += 2; doc.line(14, y, 196, y); y += 5;
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+    ab.forEach(function(a){ sitio(6); doc.text(fdateY(a.fecha), 14, y); doc.text(money(a.m), 196, y, {align:'right'}); y += 5; });
+  }
+  return doc.output('blob');
+}
+
 /* ---------- Vistas ---------- */
 function banner(){ return (S.msg ? '<div class="msg">'+esc(S.msg)+'</div>' : '') + (S.err ? '<div class="err">'+esc(S.err)+'</div>' : ''); }
 
@@ -416,7 +588,7 @@ function vLogin(){
 }
 
 function vHead(){
-  var t = {inicio:'Inicio', venta:(S.vm === 'mos' ? 'Total de mostrador' : 'Venta a cliente'), cobrar:'Cuentas por cobrar', pagar:'Cuentas por pagar', reporte:(S.rep.per === 'sem' ? 'Reporte semanal' : 'Reporte mensual'), mas:'Más', cola:'Pendientes de enviar'}[S.tab];
+  var t = {inicio:'Inicio', venta:(S.vm === 'mos' ? 'Total de mostrador' : 'Venta a cliente'), cobrar:'Cuentas por cobrar', pagar:'Cuentas por pagar', reporte:(S.rep.per === 'sem' ? 'Reporte semanal' : 'Reporte mensual'), mas:'Más', cola:'Pendientes de enviar', pend:'Por completar'}[S.tab];
   if (S.tab === 'cobrar' && S.hist) t = S.hist.nombre;
   if (S.tab === 'pagar' && S.pagar.hist) t = S.pagar.hist.nombre;
   if (S.tab === 'mas') t = {menu:'Más', clientes:'Clientes', proveedores:'Proveedores', productos:'Productos', usuarios:'Usuarios', auditoria:'Registro de cambios', respaldo:'Respaldo de datos', talonarios:'Control de talonarios', ventas:'Ventas'}[S.mas] || 'Más';
@@ -468,7 +640,7 @@ function vVentaCli(){
     return '<div class="wn">Antes de vender hace falta crear ' + falta + '.' +
       (S.rol === 'admin' ? ' Hazlo en <b>Más</b>.' : ' Pídeselo al administrador.') + '</div>';
   }
-  var h = '<div class="f"><div class="lbl">Cliente</div><select onchange="A.setCli(this.value)"><option value="">Elige un cliente</option>' + opcionesClientes(cl, v.cli) + '</select></div>';
+  var h = vCompl() + '<div class="f"><div class="lbl">Cliente</div><select onchange="A.setCli(this.value)"><option value="">Elige un cliente</option>' + opcionesClientes(cl, v.cli) + '</select></div>';
   h += vTalForm();
   var p = pr.filter(function(x){ return x.id === v.prod; })[0] || pr[0];
   var av = presDe(p), pres = av.indexOf(v.pres) >= 0 ? v.pres : av[0];
@@ -488,7 +660,7 @@ function vVentaCli(){
   h += '<div class="seg"><button class="'+(v.forma === 'contado' ? 'on' : '')+'" onclick="A.forma(\'contado\')">Contado</button>' +
     '<button class="'+(v.forma === 'credito' ? 'on' : '')+'" onclick="A.forma(\'credito\')">A crédito</button></div>';
   h += '<div class="row" style="font-weight:600;border:none"><span>Total</span><span>'+money(lineasTotal())+'</span></div>';
-  h += '<button class="pri" style="width:100%;margin-top:6px"'+(S.busy ? ' disabled' : '')+' onclick="A.reg()">'+(S.busy ? 'Guardando…' : 'Registrar venta')+'</button>';
+  h += '<div class="seg" style="margin:6px 0 0"><button onclick="A.pendGuardarVenta()"'+(S.busy ? ' disabled' : '')+'>Guardar para después</button><button class="pri" onclick="A.reg()"'+(S.busy ? ' disabled' : '')+'>'+(S.busy ? 'Guardando…' : 'Registrar venta')+'</button></div>';
   return h;
 }
 
@@ -533,16 +705,27 @@ function vCobrar(){
   S.saldos.forEach(function(c){ n[tipoDe(c.id)]++; });
   h += filtroClientes(n);
   var vis = S.saldos.filter(function(c){ return S.cf[tipoDe(c.id)]; }), tot = 0;
+  h += resumenEdad(vis);
   if (!vis.length) h += '<div class="lbl" style="padding:24px 0;text-align:center">Ningún cliente tiene saldo pendiente.</div>';
   vis.forEach(function(c){
     tot += +c.saldo;
-    h += '<div class="row"><span><span style="cursor:pointer;color:var(--ac)" onclick="A.verHist(\''+c.id+'\')">'+esc(c.nombre)+'</span> '+tagTipo(tipoDe(c.id))+'<div class="sub">Saldo '+money(c.saldo)+'</div></span>' +
+    h += '<div class="row"><span><span style="cursor:pointer;color:var(--ac)" onclick="A.verHist(\''+c.id+'\')">'+esc(c.nombre)+'</span> '+tagTipo(tipoDe(c.id))+'<div class="sub">Saldo '+money(c.saldo)+(S.edad && S.edad[c.id] && S.edad[c.id].max > 0 ? ' · Deuda más antigua: <span class="'+(S.edad[c.id].max > 90 ? 'bad' : (S.edad[c.id].max > 60 ? 'warnc' : ''))+'">'+S.edad[c.id].max+' días</span>' : '')+'</div></span>' +
       '<span class="r"><input id="ab'+c.id+'" type="text" inputmode="decimal" placeholder="Monto" style="width:90px" aria-label="Monto del abono">' +
       '<button onclick="A.abonar(\''+c.id+'\')"'+(S.busy ? ' disabled' : '')+'>Abonar</button></span></div>';
   });
   h += '<div class="row" style="font-weight:600;border:none"><span>Total pendiente</span><span>'+money(tot)+'</span></div>';
   if (vis.length) h += '<div class="lbl">Toca el nombre de un cliente para ver su historial.</div>';
   return h;
+}
+
+function resumenEdad(vis){
+  if (!S.edad) return '';
+  var t = [0, 0, 0, 0];
+  vis.forEach(function(c){ var o = S.edad[c.id]; if (o) o.b.forEach(function(v, i){ t[i] += v; }); });
+  if (!(t[0] + t[1] + t[2] + t[3] > 0)) return '';
+  return '<div class="lbl" style="margin:10px 0 4px">Lo que te deben, por antigüedad</div><div class="g" style="margin-bottom:8px">' + CUB.map(function(n, i){
+    return '<div class="m"><div class="lbl">' + n + '</div><div style="font-size:18px;font-weight:600" class="' + (i === 3 ? 'bad' : (i === 2 ? 'warnc' : '')) + '">' + money(t[i]) + '</div></div>';
+  }).join('') + '</div>';
 }
 
 function vSA(){
@@ -554,6 +737,7 @@ function vSA(){
     '<div class="f"><div class="lbl">Cliente</div><select onchange="A.saF(\'cli\',this.value)"><option value="">Elige un cliente</option>' +
     cl.map(function(x){ return '<option value="'+x.id+'"'+(c.cli === x.id ? ' selected' : '')+'>'+esc(x.nombre)+'</option>'; }).join('') + '</select></div>' +
     '<div class="f"><div class="lbl">Monto que debe ($)</div><input type="text" inputmode="decimal" placeholder="0.00" value="'+esc(c.monto)+'" oninput="A.saF(\'monto\',this.value)"></div>' +
+    '<div class="f"><div class="lbl">Fecha de la deuda (sirve para saber su antigüedad)</div><input type="date" max="'+hoy()+'" value="'+esc(c.fecha || hoy())+'" onchange="A.saF(\'fecha\',this.value)"></div>' +
     '<div class="f"><div class="lbl">Nota (opcional)</div><input type="text" placeholder="Ej: cuenta al 31 de octubre" value="'+esc(c.nota)+'" oninput="A.saF(\'nota\',this.value)"></div>' +
     '<div class="seg" style="margin-bottom:0"><button onclick="A.cancelSA()">Cancelar</button><button class="pri" onclick="A.saveSA()"'+(S.busy ? ' disabled' : '')+'>'+(S.busy ? 'Guardando…' : 'Cargar saldo')+'</button></div></div>';
 }
@@ -564,7 +748,7 @@ function vHist(){
   if (H.cargando) return h + '<div class="lbl">Cargando…</div>';
   h += '<div class="g"><div class="m"><div class="lbl">Compras</div><div class="big">'+money(H.compras)+'</div></div>' +
     '<div class="m"><div class="lbl">Saldo</div><div class="big '+(H.saldo > 0 ? 'warnc' : 'ok')+'">'+money(H.saldo)+'</div></div></div>' +
-    '<div class="h">Movimientos</div>';
+    vEstadoCuenta(H) + '<div class="h">Movimientos</div>';
   if (!H.movs.length) h += '<div class="lbl" style="padding:12px 0">Sin movimientos.</div>';
   h += H.movs.map(function(x){
     var lab = x.t === 'a' ? 'Abono' : (x.sa ? 'Saldo anterior' : (x.forma === 'contado' ? 'Compra de contado' : 'Compra a crédito'));
@@ -576,9 +760,9 @@ function vHist(){
 function vMas(){
   var h = banner();
   if (S.mas === 'menu') {
-    var it = [['clientes','Clientes'], ['proveedores','Proveedores'], ['productos','Productos y precios'], ['usuarios','Usuarios'], ['ventas','Ventas (corregir o anular)'], ['talonarios','Control de talonarios'], ['auditoria','Registro de cambios'], ['respaldo','Respaldo de datos']];
+    var it = [['pend','Por completar'], ['clientes','Clientes'], ['proveedores','Proveedores'], ['productos','Productos y precios'], ['usuarios','Usuarios'], ['ventas','Ventas (corregir o anular)'], ['talonarios','Control de talonarios'], ['auditoria','Registro de cambios'], ['respaldo','Respaldo de datos']];
     return h + it.map(function(x){
-      return '<div class="row tap" onclick="A.mas(\''+x[0]+'\')"><span>'+x[1]+'</span>'+ic('next')+'</div>';
+      return '<div class="row tap" onclick="'+(x[0] === 'pend' ? 'A.go(\'pend\')' : 'A.mas(\''+x[0]+'\')')+'"><span>'+x[1]+(x[0] === 'pend' && listaPend().length ? ' <span class="tag r">'+listaPend().length+'</span>' : '')+'</span>'+ic('next')+'</div>';
     }).join('') + '<div class="lbl" style="margin-top:16px">Versión '+VERSION+'</div>';
   }
   var back = '<button onclick="A.mas(\'menu\')" style="margin-bottom:10px;display:inline-flex;align-items:center;gap:4px">'+ic('back',18)+' Volver</button>';
@@ -684,14 +868,14 @@ function vPagar(){
     if (!prs.length) {
       h += '<div class="wn">Primero crea un proveedor en <b>Más → Proveedores</b>.</div><button onclick="A.cancelCompra()" style="margin-bottom:10px">Cancelar</button>';
     } else {
-      h += '<div class="m" style="margin-bottom:12px"><div class="f"><div class="lbl">Proveedor</div><select onchange="A.cp(\'prov\',this.value)"><option value="">Elige un proveedor</option>' +
+      h += vCompl() + '<div class="m" style="margin-bottom:12px"><div class="f"><div class="lbl">Proveedor</div><select onchange="A.cp(\'prov\',this.value)"><option value="">Elige un proveedor</option>' +
         prs.map(function(p){ return '<option value="'+p.id+'"'+(c.prov === p.id ? ' selected' : '')+'>'+esc(p.nombre)+'</option>'; }).join('') + '</select></div>' +
         '<div class="f"><div class="lbl">Monto de la compra ($)</div><input type="text" inputmode="decimal" placeholder="0.00" value="'+esc(c.monto)+'" oninput="A.cp(\'monto\',this.value)"></div>' +
         '<div class="f"><div class="lbl">Nota (opcional)</div><input type="text" placeholder="Factura, producto…" value="'+esc(c.nota)+'" oninput="A.cp(\'nota\',this.value)"></div>' +
         '<div class="seg"><button class="'+(c.forma === 'credito' ? 'on' : '')+'" onclick="A.cpForma(\'credito\')">A crédito</button>' +
         '<button class="'+(c.forma === 'contado' ? 'on' : '')+'" onclick="A.cpForma(\'contado\')">De contado</button></div>' +
         '<div class="sub" style="margin-bottom:8px">'+(c.forma === 'credito' ? 'Queda como deuda con el proveedor hasta que la pagues.' : 'Se registra la compra y su pago al mismo tiempo; no deja deuda.')+'</div>' +
-        '<div class="seg" style="margin-bottom:0"><button onclick="A.cancelCompra()">Cancelar</button><button class="pri" onclick="A.regCompra()"'+(S.busy ? ' disabled' : '')+'>'+(S.busy ? 'Guardando…' : 'Registrar compra')+'</button></div></div>';
+        '<div class="seg" style="margin-bottom:6px"><button onclick="A.pendGuardarCompra()"'+(S.busy ? ' disabled' : '')+'>Guardar para después</button><button class="pri" onclick="A.regCompra()"'+(S.busy ? ' disabled' : '')+'>'+(S.busy ? 'Guardando…' : 'Registrar compra')+'</button></div><button style="width:100%" onclick="A.cancelCompra()">Cancelar</button></div>';
     }
   } else {
     h += '<button class="pri" style="width:100%;margin-bottom:8px" onclick="A.nuevaCompra()">Nueva compra a proveedor</button>';
@@ -741,7 +925,7 @@ function vProveedores(){
   return h;
 }
 
-var ORDEN_REST = ['clientes', 'proveedores', 'productos', 'precios_cliente', 'ventas', 'venta_items', 'abonos', 'cierres_mostrador', 'compras_proveedor', 'pagos_proveedor'];
+var ORDEN_REST = ['clientes', 'proveedores', 'productos', 'precios_cliente', 'ventas', 'venta_items', 'abonos', 'cierres_mostrador', 'compras_proveedor', 'pagos_proveedor', 'pendientes'];
 var GENERADAS = {venta_items:['subtotal'], cierres_mostrador:['total']};
 
 function vRestaurar(){
@@ -857,6 +1041,7 @@ function vVentaEd(){
   var h = '<div class="m"><div class="f"><div class="lbl">Cliente</div><select onchange="A.edF(\'cli\',this.value)">' + opcionesClientes(cl, E.cli) + '</select></div>';
   if (E.sa) {
     h += '<div class="f"><div class="lbl">Monto que debe ($)</div><input type="text" inputmode="decimal" value="' + esc(E.monto) + '" oninput="A.edF(\'monto\',this.value)"></div>' +
+      '<div class="f"><div class="lbl">Fecha de la deuda</div><input type="date" max="' + hoy() + '" value="' + esc(E.fecha) + '" onchange="A.edF(\'fecha\',this.value)"></div>' +
       '<div class="f"><div class="lbl">Nota</div><input type="text" value="' + esc(E.nota) + '" oninput="A.edF(\'nota\',this.value)"></div>';
   } else {
     h += '<div class="lbl">Forma de pago</div><div class="seg" style="margin:4px 0 10px"><button class="' + (E.forma === 'contado' ? 'on' : '') + '" onclick="A.edForma(\'contado\')">Contado</button>' +
@@ -879,7 +1064,7 @@ function vVentaEd(){
   return h + '<div class="seg" style="margin:10px 0 0"><button onclick="A.vtCancelEd()">Cancelar</button><button class="pri" onclick="A.vtGuardar()"' + (S.busy ? ' disabled' : '') + '>' + (S.busy ? 'Guardando…' : 'Guardar corrección') + '</button></div></div>';
 }
 
-var TABLAS_RESPALDO = ['clientes', 'proveedores', 'productos', 'precios_cliente', 'ventas', 'venta_items', 'abonos', 'cierres_mostrador', 'compras_proveedor', 'pagos_proveedor', 'perfiles', 'auditoria'];
+var TABLAS_RESPALDO = ['clientes', 'proveedores', 'productos', 'precios_cliente', 'ventas', 'venta_items', 'abonos', 'cierres_mostrador', 'compras_proveedor', 'pagos_proveedor', 'pendientes', 'perfiles', 'auditoria'];
 
 function vRespaldo(){
   var R = S.rs, ult = lsGet('ult_respaldo'), h = '';
@@ -946,16 +1131,16 @@ function vReporte(){
   return h;
 }
 
-var TL = {ventas:'Venta', venta_items:'Detalle de venta', abonos:'Abono', cierres_mostrador:'Total de mostrador', clientes:'Cliente', proveedores:'Proveedor', productos:'Producto', perfiles:'Usuario', compras_proveedor:'Compra a proveedor', pagos_proveedor:'Pago a proveedor', precios_cliente:'Precio especial'};
+var TL = {ventas:'Venta', venta_items:'Detalle de venta', abonos:'Abono', cierres_mostrador:'Total de mostrador', clientes:'Cliente', proveedores:'Proveedor', productos:'Producto', perfiles:'Usuario', compras_proveedor:'Compra a proveedor', pagos_proveedor:'Pago a proveedor', precios_cliente:'Precio especial', pendientes:'Por completar'};
 var AL = {INSERT:'Creó', UPDATE:'Editó', DELETE:'Eliminó'};
-var FLAB = {cliente_id:'Cliente', producto_id:'Producto', proveedor_id:'Proveedor', forma:'Forma', total:'Total', fecha:'Fecha', monto:'Monto', kilos:'Kilos', precio_kg:'Precio/kg', nombre:'Nombre', telefono:'Teléfono', activo:'Activo', rol:'Rol', correo:'Correo', efectivo:'Efectivo', punto_venta_1:'Punto de venta 1', punto_venta_2:'Punto de venta 2', pago_movil:'Pago móvil', nota:'Nota', es_saldo_anterior:'Saldo anterior', talonario_serie:'Serie', talonario_numero:'N.º de talonario', anulada:'Anulada', anulada_motivo:'Motivo de la anulación', tipo:'Tipo', presentacion:'Presentación', precio:'Precio especial', precio_entero:'Precio entero', precio_ruedas:'Precio ruedas', precio_filete:'Precio filete'};
-var FHID = {anulada_por:1, anulada_en:1, id:1, creado_en:1, actualizado_en:1, creado_por:1, venta_id:1, subtotal:1};
+var FLAB = {cliente_id:'Cliente', producto_id:'Producto', proveedor_id:'Proveedor', forma:'Forma', total:'Total', fecha:'Fecha', monto:'Monto', kilos:'Kilos', precio_kg:'Precio/kg', nombre:'Nombre', telefono:'Teléfono', activo:'Activo', rol:'Rol', correo:'Correo', efectivo:'Efectivo', punto_venta_1:'Punto de venta 1', punto_venta_2:'Punto de venta 2', pago_movil:'Pago móvil', nota:'Nota', es_saldo_anterior:'Saldo anterior', talonario_serie:'Serie', talonario_numero:'N.º de talonario', anulada:'Anulada', anulada_motivo:'Motivo de la anulación', estado:'Estado', falta:'Falta', resumen:'Resumen', tipo:'Tipo', presentacion:'Presentación', precio:'Precio especial', precio_entero:'Precio entero', precio_ruedas:'Precio ruedas', precio_filete:'Precio filete'};
+var FHID = {datos:1, ref_id:1, cerrado_por:1, cerrado_en:1, anulada_por:1, anulada_en:1, id:1, creado_en:1, actualizado_en:1, creado_por:1, venta_id:1, subtotal:1};
 var FMON = {total:1, monto:1, efectivo:1, punto_venta_1:1, punto_venta_2:1, pago_movil:1, precio_kg:1, precio:1, precio_entero:1, precio_ruedas:1, precio_filete:1};
 
 function fval(k, v){
   if (v === null || v === undefined || v === '') return '—';
   if (typeof v === 'boolean') return v ? 'Sí' : 'No';
-  if (k === 'tipo') return v === 'restaurante' ? 'Restaurante' : 'Particular';
+  if (k === 'tipo') return v === 'restaurante' ? 'Restaurante' : (v === 'particular' ? 'Particular' : (v === 'venta' ? 'Venta' : (v === 'compra' ? 'Compra' : String(v))));
   if (k === 'presentacion') return presLab(v);
   if (k === 'cliente_id') { var c = S.clientes.filter(function(x){ return x.id === v; })[0]; return c ? c.nombre : '(cliente)'; }
   if (k === 'proveedor_id') { var pv = S.proveedores.filter(function(x){ return x.id === v; })[0]; return pv ? pv.nombre : '(proveedor)'; }
@@ -989,7 +1174,7 @@ function resumen(a){
 
 function vAuditoria(){
   var f = S.aud.filtro;
-  var opts = [['', 'Todo'], ['ventas', 'Ventas'], ['abonos', 'Abonos'], ['cierres_mostrador', 'Total de mostrador'], ['clientes', 'Clientes'], ['precios_cliente', 'Precios especiales'], ['proveedores', 'Proveedores'], ['compras_proveedor', 'Compras a proveedores'], ['pagos_proveedor', 'Pagos a proveedores'], ['productos', 'Productos'], ['perfiles', 'Usuarios']];
+  var opts = [['', 'Todo'], ['ventas', 'Ventas'], ['abonos', 'Abonos'], ['cierres_mostrador', 'Total de mostrador'], ['clientes', 'Clientes'], ['precios_cliente', 'Precios especiales'], ['pendientes', 'Por completar'], ['proveedores', 'Proveedores'], ['compras_proveedor', 'Compras a proveedores'], ['pagos_proveedor', 'Pagos a proveedores'], ['productos', 'Productos'], ['perfiles', 'Usuarios']];
   var h = '<div class="f"><div class="lbl">Mostrar</div><select onchange="A.audF(this.value)">' +
     opts.map(function(o){ return '<option value="'+o[0]+'"'+(f === o[0] ? ' selected' : '')+'>'+o[1]+'</option>'; }).join('') + '</select></div>';
   if (!S.aud.lista) return h + '<div class="lbl">Cargando…</div>';
@@ -1012,9 +1197,10 @@ function render(){
   }
   var sinRed = navigator.onLine === false, body;
   if (S.tab === 'cola') body = vCola();
+  else if (S.tab === 'pend') body = vPend();
   else if (sinRed && ['inicio', 'cobrar', 'pagar', 'reporte', 'mas'].indexOf(S.tab) >= 0) body = vSinRed();
   else body = {inicio:vInicio, venta:vVenta, cobrar:vCobrar, pagar:vPagar, reporte:vReporte, mas:vMas}[S.tab]();
-  app.innerHTML = vHead() + '<main>' + (S.tab === 'cola' ? '' : estadoBar()) + body + '</main>' + vNav();
+  app.innerHTML = vHead() + '<main>' + (S.tab === 'cola' ? '' : estadoBar() + pendBar()) + body + '</main>' + vNav();
   if (S.tab === 'venta') avisoTal();
 }
 
@@ -1072,6 +1258,7 @@ async function cargarTodo(){
   S.boot = false; S.busy = false; render();
   if (S.rol === 'admin') cargarInicio();
   sync();
+  cargarPend();
 }
 
 async function cargarInicio(){
@@ -1103,6 +1290,16 @@ async function cargarSaldos(){
     if (r.error) throw r.error;
     S.saldos = r.data;
   } catch (e) { setErr(errTxt(e)); if (!S.saldos) S.saldos = []; }
+  try {
+    var filas = await all(function(){ return db.from('deuda_pendiente_clientes').select('cliente_id,fecha,pendiente').order('fecha').order('id'); });
+    var por = {};
+    filas.forEach(function(f){
+      var d = edadDias(f.fecha), o = por[f.cliente_id] || (por[f.cliente_id] = {max:0, b:[0, 0, 0, 0]});
+      if (d > o.max) o.max = d;
+      o.b[cubeta(d)] += +f.pendiente;
+    });
+    S.edad = por;
+  } catch (e) { S.edad = null; }
   if (S.tab === 'cobrar') render();
 }
 
@@ -1233,13 +1430,13 @@ A.salir = async function(){
   try {
     if (S.user) localStorage.removeItem('cat_' + S.user.id);
     localStorage.removeItem('ult_usuario');
-    if (S.user) localStorage.removeItem('tal_' + S.user.id);
+    if (S.user) { localStorage.removeItem('tal_' + S.user.id); localStorage.removeItem('pend_' + S.user.id); }
     Object.keys(localStorage).forEach(function(k){ if (/^sb-.*-auth-token/.test(k)) localStorage.removeItem(k); });
   } catch (e) {}
   S.user = null; S.rol = null; S.nombre = ''; S.ini = null; S.saldos = null; S.hist = null; S.perfiles = []; S.perfMap = {};
   S.proveedores = []; S.pagar = {saldos:null, hist:null, compra:null}; S.rep.datos = null; S.sa = null;
   S.v = {cli:'', prod:'', kilos:'1', lineas:[], forma:'contado'};
-  S.msg = ''; S.err = ''; S.busy = false; S.off = false; S.q = [];
+  S.msg = ''; S.err = ''; S.busy = false; S.off = false; S.q = []; S.compl = null; S.pn.lista = null;
   render();
 };
 
@@ -1247,6 +1444,7 @@ A.go = function(t){
   S.tab = t; S.msg = ''; S.err = ''; S.hist = null; S.mas = 'menu'; S.ce = null; S.pe = null; S.pf = null; S.pve = null;
   S.pagar.hist = null; S.pagar.compra = null; S.sa = null; S.sp = null;
   render();
+  if (t === 'pend') cargarPend();
   if (navigator.onLine === false) return;
   if (t === 'inicio') cargarInicio();
   if (t === 'cobrar') cargarSaldos();
@@ -1356,6 +1554,16 @@ A.reg = async function(){
       if (!ex.error && ex.data === true) { S.busy = false; setErr(etqTal(t.serie, nT) + ' ya está registrada. Revisa el número del talonario.'); render(); return; }
     } catch (e) {}
   }
+  if (S.compl && S.compl.tipo === 'venta' && navigator.onLine !== false) {
+    try {
+      var pe = await conTiempo(db.from('pendientes').select('estado').eq('id', S.compl.id).maybeSingle(), 8000);
+      if (!pe.error && pe.data && pe.data.estado !== 'pendiente') {
+        S.busy = false; S.compl = null;
+        setErr('Este pendiente ya fue ' + (pe.data.estado === 'completado' ? 'completado' : 'descartado') + ' por otra persona. No se registró de nuevo.');
+        render(); cargarPend(); return;
+      }
+    } catch (e) {}
+  }
   var venta = {id:vid, cliente_id:v.cli, forma:v.forma, total:total, fecha:hoy(), creado_en:new Date().toISOString(),
     talonario_serie:nT === null ? null : t.serie, talonario_numero:nT};
   var items = v.lineas.map(function(l){ return {id:uuid(), venta_id:vid, producto_id:l.producto_id, presentacion:l.pres, kilos:l.kilos, precio_kg:l.precio}; });
@@ -1364,6 +1572,7 @@ A.reg = async function(){
   var forma = v.forma === 'credito' ? 'a crédito' : 'de contado', etq = etqTal(venta.talonario_serie, nT);
   S.v.lineas = []; S.v.cli = ''; S.v.forma = 'contado'; S.v.kilos = '1';
   S.v.tal = {serie:t.serie, numero:'', sin:false};
+  if (S.compl && S.compl.tipo === 'venta') { enqueue('pend_cerrar', {id:S.compl.id, estado:'completado', ref:vid}); S.compl = null; }
   S.ini = null; S.saldos = null;
   await sync();
   var ref = money(total) + ' ' + forma + ' · ' + cn + (etq ? ' · ' + etq : '');
@@ -1410,6 +1619,10 @@ A.verHist = async function(id){
     movs.sort(function(a, b){ return a.ts < b.ts ? 1 : -1; });
     S.hist.movs = movs; S.hist.compras = compras;
     if (r[2].data) S.hist.saldo = +r[2].data.saldo;
+    try {
+      var pd = await db.from('deuda_pendiente_clientes').select('id,fecha,total,pendiente,talonario_serie,talonario_numero').eq('cliente_id', id).order('fecha');
+      S.hist.pend = pd.error ? [] : pd.data;
+    } catch (x) { S.hist.pend = []; }
   } catch (e) { setErr(errTxt(e)); }
   if (S.hist) S.hist.cargando = false;
   render();
@@ -1441,6 +1654,7 @@ A.regCompra = async function(){
     }
     setMsg('Compra registrada: ' + money(m) + ' · ' + pn + (contado ? ' (de contado)' : ' (a crédito)') + aviso);
     S.pagar.compra = null; S.ini = null;
+    if (S.compl && S.compl.tipo === 'compra') { var cid = S.compl.id; S.compl = null; try { await conTiempo(db.from('pendientes').update({estado:'completado'}).eq('id', cid).select('id'), 15000); } catch (x) {} cargarPend(); }
     await cargarSaldosP();
   } catch (e) { setErr(errTxt(e)); }
   S.busy = false; render();
@@ -1575,7 +1789,7 @@ A.compartir = async function(){
 };
 
 /* ---------- Acciones: saldo anterior de clientes (administrador) ---------- */
-A.nuevoSA = function(){ S.sa = {cli:'', monto:'', nota:''}; S.msg = ''; S.err = ''; render(); };
+A.nuevoSA = function(){ S.sa = {cli:'', monto:'', nota:'', fecha:hoy()}; S.msg = ''; S.err = ''; render(); };
 A.cancelSA = function(){ S.sa = null; S.err = ''; render(); };
 A.saF = function(k, v){ S.sa[k] = v; };
 A.saveSA = async function(){
@@ -1588,7 +1802,7 @@ A.saveSA = async function(){
   var cn = (S.clientes.filter(function(x){ return x.id === c.cli; })[0] || {}).nombre || '';
   S.busy = true; render();
   try {
-    var r = await db.from('ventas').insert({cliente_id:c.cli, forma:'credito', total:m, es_saldo_anterior:true, nota:'Saldo anterior' + (nota ? ' · ' + nota : '')});
+    var r = await db.from('ventas').insert({cliente_id:c.cli, forma:'credito', total:m, fecha:(c.fecha && c.fecha <= hoy()) ? c.fecha : hoy(), es_saldo_anterior:true, nota:'Saldo anterior' + (nota ? ' · ' + nota : '')});
     if (r.error) throw r.error;
     setMsg('Saldo anterior cargado: ' + money(m) + ' · ' + cn);
     S.sa = null; S.ini = null;
@@ -1664,7 +1878,7 @@ A.reconectar = async function(){
     } else if (r.error && esRed(r.error)) { return; }
     else { S.user = null; S.rol = null; S.off = false; render(); return; }
   } catch (e) { return; }
-  render(); sync();
+  render(); sync(); cargarPend();
   if (S.rol === 'admin' && ['inicio', 'cobrar', 'pagar', 'reporte'].indexOf(S.tab) >= 0) A.go(S.tab);
 };
 
@@ -1757,6 +1971,7 @@ async function insertarFilas(t, filas, notas){
     Object.keys(r).forEach(function(k){ if ((GENERADAS[t] || []).indexOf(k) < 0) o[k] = r[k]; });
     if (o.creado_por && !users[o.creado_por]) { o.creado_por = null; notas.reasignados++; }
     if (o.anulada_por && !users[o.anulada_por]) o.anulada_por = null;
+    if (o.cerrado_por && !users[o.cerrado_por]) o.cerrado_por = null;
     return o;
   });
   for (var i = 0; i < limpias.length; i += 200) {
@@ -1853,7 +2068,7 @@ A.vtGuardar = async function(){
     if (E.sa) {
       var m = Math.round(num(E.monto) * 100) / 100;
       if (!(m > 0)) throw new Error('Escribe el monto que debe el cliente.');
-      var r0 = await db.from('ventas').update({cliente_id:E.cli, total:m, nota:(E.nota || '').trim() || null}).eq('id', E.id).select('id');
+      var r0 = await db.from('ventas').update({cliente_id:E.cli, total:m, fecha:E.fecha || D.fecha, nota:(E.nota || '').trim() || null}).eq('id', E.id).select('id');
       if (r0.error) throw r0.error;
       if (!r0.data || !r0.data.length) throw new Error('No se pudo guardar la corrección.');
     } else {
@@ -1994,6 +2209,117 @@ A.restaurar = async function(){
     setMsg(rempl ? 'Listo: los datos quedaron como en el respaldo.' : 'Listo: se agregó lo que faltaba.');
   } catch (e) { setErr(errTxt(e) + ' Puedes volver a intentarlo: repetir no duplica registros.'); }
   R.busy = false; R.prog = ''; R.conf = ''; render();
+};
+
+/* ---------- Acciones: Por completar ---------- */
+A.volverPend = function(){ A.go(S.rol === 'admin' ? 'inicio' : 'venta'); };
+A.pendCancelar = function(){ S.compl = null; render(); };
+A.pendGuardarVenta = async function(){
+  if (S.busy) return;
+  var v = S.v, t = tal();
+  if (!v.cli && !v.lineas.length) { setErr('Para guardar para después elige un cliente o agrega al menos un producto.'); render(); return; }
+  var cn = (S.clientes.filter(function(c){ return c.id === v.cli; })[0] || {}).nombre || '';
+  var datos = {titulo:cn || 'Sin cliente', detalle:v.lineas.length + (v.lineas.length === 1 ? ' producto' : ' productos') + ' · ' + money(lineasTotal()),
+    cli:v.cli, forma:v.forma, lineas:v.lineas.map(function(l){ return {producto_id:l.producto_id, nombre:l.nombre, pres:l.pres, kilos:l.kilos, precio:l.precio, esp:l.esp, lista:l.lista}; }),
+    tal:{serie:t.serie, numero:String(t.numero).replace(/\D/g, ''), sin:!!t.sin}};
+  var nuevo = !(S.compl && S.compl.tipo === 'venta');
+  var row = {id:nuevo ? uuid() : S.compl.id, tipo:'venta', datos:datos, resumen:datos.titulo + ' · ' + datos.detalle, falta:faltaVenta(v, t), estado:'pendiente'};
+  if (nuevo) row.creado_en = new Date().toISOString();
+  S.busy = true; render();
+  var j = enqueue('pendiente', {row:row});
+  if (!j) { S.busy = false; setErr('No se pudo guardar en este teléfono. Libera espacio e inténtalo de nuevo.'); render(); return; }
+  S.v.lineas = []; S.v.cli = ''; S.v.forma = 'contado'; S.v.kilos = '1'; S.v.tal = {serie:t.serie, numero:'', sin:false}; S.compl = null;
+  await sync();
+  if (S.q.indexOf(j) >= 0 && j.est === 'error') setErr('No se pudo guardar el pendiente: ' + j.err + ' Revísalo en Pendientes de enviar.');
+  else setMsg('Guardado en Por completar: ' + datos.titulo + ' · Falta: ' + row.falta + '.' + (S.q.indexOf(j) >= 0 ? ' Se enviará cuando vuelva el internet.' : ''));
+  S.busy = false; render(); cargarPend();
+};
+A.pendGuardarCompra = async function(){
+  if (S.busy) return;
+  var c = S.pagar.compra;
+  if (!c || (!c.prov && !String(c.monto || '').trim() && !String(c.nota || '').trim())) { setErr('Para guardar para después elige un proveedor o escribe el monto o una nota.'); render(); return; }
+  var pn = (S.proveedores.filter(function(p){ return p.id === c.prov; })[0] || {}).nombre || '';
+  var m = num(c.monto), nota = String(c.nota || '').trim();
+  var datos = {titulo:pn || 'Sin proveedor', detalle:(nota ? nota + ' · ' : '') + (m > 0 ? money(m) : 'Sin monto'), prov:c.prov, monto:String(c.monto || ''), nota:nota, forma:c.forma};
+  var nuevo = !(S.compl && S.compl.tipo === 'compra');
+  var row = {id:nuevo ? uuid() : S.compl.id, tipo:'compra', datos:datos, resumen:datos.titulo + ' · ' + datos.detalle, falta:faltaCompra(c), estado:'pendiente'};
+  if (nuevo) row.creado_en = new Date().toISOString();
+  S.busy = true; render();
+  var j = enqueue('pendiente', {row:row});
+  if (!j) { S.busy = false; setErr('No se pudo guardar en este teléfono. Libera espacio e inténtalo de nuevo.'); render(); return; }
+  S.pagar.compra = null; S.compl = null;
+  await sync();
+  if (S.q.indexOf(j) >= 0 && j.est === 'error') setErr('No se pudo guardar el pendiente: ' + j.err + ' Revísalo en Pendientes de enviar.');
+  else setMsg('Guardado en Por completar: ' + datos.titulo + ' · Falta: ' + row.falta + '.' + (S.q.indexOf(j) >= 0 ? ' Se enviará cuando vuelva el internet.' : ''));
+  S.busy = false; render(); cargarPend();
+};
+A.pendCompletar = async function(id){
+  var it = listaPend().filter(function(r){ return r.id === id; })[0];
+  if (!it) return;
+  if (navigator.onLine !== false) {
+    try {
+      var st = await conTiempo(db.from('pendientes').select('estado').eq('id', id).maybeSingle(), 8000);
+      if (!st.error && st.data && st.data.estado !== 'pendiente') {
+        setErr('Este pendiente ya fue ' + (st.data.estado === 'completado' ? 'completado' : 'descartado') + ' por otra persona.');
+        await cargarPend(); render(); return;
+      }
+    } catch (e) {}
+  }
+  var d = it.datos || {};
+  if (it.tipo === 'venta') {
+    var t = d.tal || {};
+    S.v = {cli:d.cli || '', prod:'', kilos:'1', forma:d.forma || 'contado', tal:{serie:t.serie || 'N', numero:t.numero || '', sin:!!t.sin},
+      lineas:(d.lineas || []).map(function(l){ return {producto_id:l.producto_id, nombre:l.nombre, pres:l.pres, kilos:l.kilos, precio:l.precio, esp:l.esp, lista:l.lista}; })};
+    S.vm = 'cli'; S.compl = {id:id, tipo:'venta'};
+    A.go('venta');
+  } else {
+    S.compl = {id:id, tipo:'compra'};
+    A.go('pagar');
+    S.pagar.compra = {prov:d.prov || '', monto:d.monto || '', nota:d.nota || '', forma:d.forma || 'credito'};
+    render();
+  }
+};
+A.pendDescartar = async function(id){
+  var it = listaPend().filter(function(r){ return r.id === id; })[0];
+  if (!it) return;
+  var enServidor = (S.pn.lista || []).some(function(r){ return r.id === id; });
+  if (enServidor && navigator.onLine === false) { setErr('Para descartar un pendiente necesitas conexión a internet.'); render(); return; }
+  if (!window.confirm('¿Descartar este pendiente? Dejará de aparecer en la lista.')) return;
+  S.q = S.q.filter(function(j){ return !((j.tipo === 'pendiente' && j.payload.row.id === id) || (j.tipo === 'pend_cerrar' && j.payload.id === id)); });
+  qSave();
+  try {
+    if (enServidor) {
+      var r = await conTiempo(db.from('pendientes').update({estado:'descartado'}).eq('id', id).select('id'), 15000);
+      if (r.error) throw r.error;
+    }
+    if (S.compl && S.compl.id === id) S.compl = null;
+    setMsg('Pendiente descartado.');
+  } catch (e) { setErr(errTxt(e)); }
+  await cargarPend(); render();
+};
+
+/* ---------- Acciones: estado de cuenta ---------- */
+A.estadoWA = async function(){
+  var H = S.hist;
+  if (!H || H.cargando) return;
+  var cl = S.clientes.filter(function(x){ return x.id === H.id; })[0] || {}, t = textoEstado(H), n = waNum(cl.telefono);
+  if (n) { window.open('https://wa.me/' + n + '?text=' + encodeURIComponent(t), '_blank'); return; }
+  try {
+    if (navigator.share) await navigator.share({title:'Estado de cuenta · ' + H.nombre, text:t});
+    else if (navigator.clipboard) { await navigator.clipboard.writeText(t); setMsg('Mensaje copiado. Pégalo en WhatsApp.'); }
+    else setErr('Tu navegador no permite compartir desde aquí.');
+  } catch (e) { if (!e || e.name !== 'AbortError') setErr(errTxt(e)); }
+  render();
+};
+A.estadoPDF = async function(){
+  var H = S.hist;
+  if (!H || H.cargando) return;
+  try {
+    var nombre = 'estado-de-cuenta-' + String(H.nombre).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + hoy() + '.pdf';
+    await entregar(pdfEstado(H), nombre, 'application/pdf');
+    setMsg('Archivo listo: ' + nombre);
+  } catch (e) { setErr(errTxt(e)); }
+  render();
 };
 
 /* ---------- Acciones: Más (administrador) ---------- */
